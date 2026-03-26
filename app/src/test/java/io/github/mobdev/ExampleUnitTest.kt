@@ -1,4 +1,4 @@
-package io.github.mobdev
+package lab1.svag.calculator
 
 import org.junit.Test
 

@@ -4,11 +4,11 @@ plugins {
 }
 
 android {
-    namespace = "io.github.mobdev"
+    namespace = "lab1.svag.calculator"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "io.github.mobdev"
+        applicationId = "lab1.svag.calculator"
         minSdk = 24
         targetSdk = 36
         versionCode = 1
@@ -39,8 +39,11 @@ dependencies {
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.appcompat)
+    implementation("androidx.constraintlayout:constraintlayout:2.1.4")
     implementation(libs.material)
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
+    implementation("androidx.activity:activity-ktx:1.9.0")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.7.0")
 }
