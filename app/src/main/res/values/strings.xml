@@ -1,3 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">mobdev</string>
+    <string name="app_name">Список контактов</string>
+
+    <!-- Экран отсутствия разрешения -->
+    <string name="no_permission_message">Нет разрешения на чтение контактов</string>
+    <string name="grant_permission_button">Предоставить разрешение</string>
+
+    <!-- Список контактов -->
+    <string name="unknown_name">Неизвестный контакт</string>
+    <string name="no_contacts_message">Контактов не найдено</string>
+    <string name="refresh_button">Обновить</string>
+
+    <!-- Детали контакта -->
+    <string name="back_button">Назад</string>
+    <string name="detail_name">Имя: %s</string>
+    <string name="detail_phone">Телефон: %s</string>
+    <string name="detail_email">E-mail: %s</string>
+    <string name="not_available">не указано</string>
 </resources>

@@ -1,4 +1,4 @@
-package lab1.svag.calculator
+package dev.prosv.contacts
 
 import org.junit.Test
 
