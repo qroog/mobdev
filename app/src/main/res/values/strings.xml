@@ -1,17 +1,30 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Список контактов</string>
-
-    <string name="no_permission_message">Нет разрешения на чтение контактов</string>
-    <string name="grant_permission_button">Предоставить разрешение</string>
-
-    <string name="unknown_name">Неизвестный контакт</string>
-    <string name="no_contacts_message">Контактов не найдено</string>
-    <string name="refresh_button">Обновить</string>
-
-    <string name="back_button">Назад</string>
-    <string name="detail_name">Имя: %s</string>
-    <string name="detail_phone">Телефон: %s</string>
-    <string name="detail_email">E-mail: %s</string>
-    <string name="not_available">не указано</string>
+    <string name="app_name">Chat</string>
+    <string name="login">Логин</string>
+    <string name="password">Пароль</string>
+    <string name="enter">Войти</string>
+    <string name="logout">Выйти</string>
+    <string name="chats">Чаты</string>
+    <string name="choose_chat">Выберите чат</string>
+    <string name="send">Отправить</string>
+    <string name="back">Назад</string>
+    <string name="message_hint">Сообщение</string>
+    <string name="invalid_login">Неверный логин / пароль</string>
+    <string name="network_error">Ошибка сети</string>
+    <string name="no_connection">Нет подключения к интернету</string>
+    <string name="error_title">Ошибка</string>
+    <string name="ok">OK</string>
+    <string name="typing_suffix">%s печатает…</string>
+    <string name="selected_indicator">●</string>
+    <string name="add_chat">Новый чат</string>
+    <string name="create_chat_title">Создать или войти в канал</string>
+    <string name="chat_name_hint">Имя канала (например, test@channel)</string>
+    <string name="create_button">Создать</string>
+    <string name="cancel_button">Отмена</string>
+    <string name="send_failed">Не удалось отправить сообщение</string>
+    <string name="session_expired">Сессия истекла</string>
+    <string name="attach_image">Прикрепить изображение</string>
+    <string name="thumb_url">https://faerytea.name/thumb/%1$s</string>
+    <string name="image_url">https://faerytea.name/img/%1$s</string>
 </resources>
