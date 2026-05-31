@@ -1,6 +1,11 @@
 package lab3.svag.chat.viewmodel
 
 import android.app.Application
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
@@ -20,10 +25,17 @@ import lab3.svag.chat.R
 import lab3.svag.chat.data.*
 import lab3.svag.chat.network.*
 
+import lab3.svag.chat.data.local.AppDatabase
+import lab3.svag.chat.data.local.ChatEntity
+import lab3.svag.chat.data.local.toDomain
+import lab3.svag.chat.data.local.toEntity
+
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val api = ApiFactory.api
     private val store = SessionStore(app.applicationContext)
+    private val db = AppDatabase.getDatabase(app)
+    private val dao = db.chatDao()
     private val ws = WebSocketManager(ApiFactory.okHttp, ApiFactory.WS_BASE) { event ->
         onWsEvent(event)
     }
@@ -33,12 +45,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private var sessionToken: String? = null
     private var retryJob: Job? = null
+    private var messagesJob: Job? = null
     private var typingSent = false
     private var isLoggingIn = false
     private var lastSendAtMs = 0L
     private val sendDebounceMs = 350L
 
     init {
+        observeNetwork()
+
+        viewModelScope.launch {
+            dao.getChats().collect { chats ->
+                _state.update { it.copy(channels = chats.map { c -> c.name }) }
+            }
+        }
+
         viewModelScope.launch {
             store.session
                 .distinctUntilChanged()
@@ -48,8 +69,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
                     if (user.isBlank() || password.isBlank()) {
                         clearSessionState()
-                    } else if (sessionToken.isNullOrBlank() || !_state.value.loggedIn) {
-                        loginWithStoredCredentials(user, password)
+                    } else {
+                        _state.update { it.copy(loggedIn = true, user = user) }
+                        if (sessionToken.isNullOrBlank()) {
+                            loginWithStoredCredentials(user, password)
+                        }
                     }
                 }
         }
@@ -61,6 +85,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 WsEvent.Connected -> {
                     _state.update { it.copy(wsConnected = true) }
                     _state.value.selectedChat?.let { loadMessages(it, initial = false) }
+                    trySendPendingMessages()
                 }
 
                 is WsEvent.Disconnected -> {
@@ -78,8 +103,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun startWsRetryLoop(user: String, token: String) {
+    private fun startWsRetryLoop() {
         retryJob?.cancel()
+        val user = _state.value.user
+        val token = sessionToken
+        if (user.isBlank() || token.isNullOrBlank()) return
+
         ws.connect(user, token)
 
         retryJob = viewModelScope.launch {
@@ -87,12 +116,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             while (true) {
                 delay(delayMs)
                 val state = _state.value
+                val currentToken = sessionToken
 
                 when {
-                    !state.wsConnected && state.loggedIn -> {
+                    !state.wsConnected && state.loggedIn && !currentToken.isNullOrBlank() -> {
                         Log.i("AppViewModel", "Reconnecting WS (delay: $delayMs)...")
-                        ws.connect(user, token)
+                        ws.connect(state.user, currentToken)
                         delayMs = (delayMs * 2).coerceAtMost(30_000L)
+                    }
+
+                    !state.wsConnected && state.loggedIn && currentToken.isNullOrBlank() -> {
+                        Log.i("AppViewModel", "No token, attempting background login...")
+                        store.session.firstOrNull()?.let { session ->
+                            val pass = session.password.orEmpty()
+                            if (pass.isNotBlank()) {
+                                loginInternal(state.user, pass, persist = false)
+                            }
+                        }
                     }
 
                     state.wsConnected -> {
@@ -145,20 +185,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
 
                 loadChannels()
-                startWsRetryLoop(user, token)
+                startWsRetryLoop()
+                trySendPendingMessages()
             } catch (e: HttpException) {
-                _state.update {
-                    it.copy(
-                        error = if (e.code() == 401) {
-                            getApplication<Application>().getString(R.string.invalid_login)
-                        } else {
-                            getApplication<Application>().getString(R.string.network_error)
-                        }
-                    )
+                if (e.code() == 401) {
+                    _state.update {
+                        it.copy(
+                            loggedIn = false,
+                            error = getApplication<Application>().getString(R.string.invalid_login)
+                        )
+                    }
+                } else {
+                    Log.w("AppViewModel", "Network error during login", e)
+                    if (persist) {
+                        _state.update { it.copy(error = getApplication<Application>().getString(R.string.network_error)) }
+                    }
                 }
-            } catch (_: Exception) {
-                _state.update {
-                    it.copy(error = getApplication<Application>().getString(R.string.network_error))
+            } catch (e: Exception) {
+                Log.w("AppViewModel", "Error during login", e)
+                if (persist) {
+                    _state.update { it.copy(error = getApplication<Application>().getString(R.string.network_error)) }
                 }
             } finally {
                 isLoggingIn = false
@@ -180,6 +226,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun selectChat(chat: String) {
         _state.update { it.copy(selectedChat = chat, imageLink = null) }
+
+        messagesJob?.cancel()
+        messagesJob = viewModelScope.launch {
+            combine(
+                dao.getMessages(chat),
+                dao.getPendingMessagesFlow(chat)
+            ) { entities, pendingEntities ->
+                val currentUser = _state.value.user
+                val domainMessages = entities.map { it.toDomain() }
+                val pendingMessages = pendingEntities.map { it.toDomain(currentUser) }
+                
+                (domainMessages + pendingMessages)
+                    .distinctBy { it.id }
+                    .sortedBy { it.id.toLongOrNull() ?: Long.MAX_VALUE }
+            }.collect { merged ->
+                _state.update { state ->
+                    state.copy(messages = state.messages + (chat to merged))
+                }
+            }
+        }
+
         if (_state.value.moreOlder[chat] == null) {
             loadMessages(chat, initial = true)
         }
@@ -214,65 +281,77 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         endTyping()
 
-        val tempId = "temp_${System.currentTimeMillis()}"
-        val optimisticMsg = ChatMessage(
-            id = tempId,
-            from = _state.value.user,
-            to = chat,
-            data = MessageData.Text(clean),
-            time = (System.currentTimeMillis() / 1000).toString(),
-        )
-
-        onIncomingMessage(optimisticMsg)
         _state.update { it.copy(lastSentChat = chat) }
 
-        if (_state.value.wsConnected) {
-            val wsMsg = JsonObject().apply {
-                add("NewMessageText", JsonObject().apply {
-                    addProperty("to", chat)
-                    addProperty("text", clean)
-                })
-            }
-
-            val sent = ws.send(wsMsg.toString())
-            if (!sent) {
-                sendMessageHttp(chat, clean, tempId)
-            }
-        } else {
-            sendMessageHttp(chat, clean, tempId)
+        viewModelScope.launch {
+            val pending = lab3.svag.chat.data.local.PendingMessageEntity(toChat = chat, text = clean)
+            dao.insertPendingMessage(pending)
+            trySendPendingMessages()
         }
     }
 
-    private fun sendMessageHttp(chat: String, text: String, tempId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val token = sessionToken
-                if (token.isNullOrBlank()) {
-                    removeOptimisticMessage(tempId)
-                    forceRelogin()
-                    return@launch
-                }
-
-                val body = textMessageRequestBody(_state.value.user, chat, text)
-                api.sendMessage(token, body)
-
-                Log.i("AppViewModel", "HTTP fallback send success for tempId=$tempId")
-            } catch (e: HttpException) {
-                if (e.code() == 401) {
-                    forceRelogin()
-                } else {
-                    Log.e("AppViewModel", "HTTP send failed: ${e.code()}", e)
-                    removeOptimisticMessage(tempId)
-                    _state.update {
-                        it.copy(error = getApplication<Application>().getString(R.string.send_failed))
+    private fun observeNetwork() {
+        val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        try {
+            cm.registerNetworkCallback(request, object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    Log.i("AppViewModel", "Network available callback")
+                    viewModelScope.launch {
+                        delay(1000) // Give OS time to settle network
+                        val currentUser = _state.value.user
+                        if (sessionToken.isNullOrBlank() && _state.value.loggedIn && currentUser.isNotBlank()) {
+                            store.session.firstOrNull()?.let { session ->
+                                val pass = session.password.orEmpty()
+                                if (pass.isNotBlank()) {
+                                    Log.i("AppViewModel", "Restoring session after network available...")
+                                    loginInternal(currentUser, pass, persist = false)
+                                }
+                            }
+                        } else {
+                            trySendPendingMessages()
+                        }
                     }
                 }
-            } catch (e: Exception) {
-                Log.e("AppViewModel", "HTTP send failed", e)
-                removeOptimisticMessage(tempId)
-                _state.update {
-                    it.copy(error = getApplication<Application>().getString(R.string.send_failed))
+            })
+        } catch (e: Exception) {
+            Log.w("AppViewModel", "Could not register network callback", e)
+        }
+    }
+
+    private fun trySendPendingMessages() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val token = sessionToken
+            if (token.isNullOrBlank()) return@launch
+
+            val pendingList = dao.getPendingMessages()
+            if (pendingList.isEmpty()) return@launch
+
+            Log.i("AppViewModel", "Found ${pendingList.size} pending messages, trying to send...")
+
+            for (pending in pendingList) {
+                var success = false
+                var attempts = 0
+                while (!success && attempts < 3) {
+                    try {
+                        val body = textMessageRequestBody(_state.value.user, pending.toChat, pending.text)
+                        api.sendMessage(token, body)
+                        dao.deletePendingMessage(pending)
+                        Log.i("AppViewModel", "Pending message sent: ${pending.localId}")
+                        success = true
+                    } catch (e: Exception) {
+                        attempts++
+                        Log.e("AppViewModel", "Failed to send pending ${pending.localId} (attempt $attempts)", e)
+                        if (e is HttpException && e.code() == 401) {
+                            forceRelogin()
+                            return@launch
+                        }
+                        if (attempts < 3) delay(2000)
+                    }
                 }
+                if (!success) break
             }
         }
     }
@@ -295,7 +374,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
                 val token = sessionToken
                 if (token.isNullOrBlank()) {
-                    forceRelogin()
+                    _state.update { it.copy(error = getApplication<Application>().getString(R.string.network_error)) }
                     return@launch
                 }
 
@@ -373,17 +452,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun loadChannels() {
         viewModelScope.launch(Dispatchers.IO) {
-            val token = sessionToken
-            if (token.isNullOrBlank()) {
-                forceRelogin()
-                return@launch
-            }
-
+            val token = sessionToken ?: return@launch
             _state.update { it.copy(loadingChats = true) }
 
             try {
                 val channels = api.channels(token).sorted()
-                _state.update { it.copy(channels = channels, loadingChats = false) }
+                dao.insertChats(channels.map { ChatEntity(it) })
+                _state.update { it.copy(loadingChats = false) }
             } catch (e: HttpException) {
                 if (e.code() == 401) forceRelogin()
                 _state.update { it.copy(loadingChats = false) }
@@ -395,12 +470,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun loadMessages(chat: String, initial: Boolean, lastKnownId: String? = null) {
         viewModelScope.launch(Dispatchers.IO) {
-            val token = sessionToken
-            if (token.isNullOrBlank()) {
-                forceRelogin()
-                return@launch
-            }
-
+            val token = sessionToken ?: return@launch
             _state.update { it.copy(loadingMessages = it.loadingMessages + chat) }
 
             try {
@@ -423,31 +493,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
 
                 _state.update { state ->
-                    val currentMessages = state.messages[chat].orEmpty()
-                    val old = if (initial) emptyList() else currentMessages
-
-                    val filteredOld = old.filter { oldMsg ->
-                        if (!oldMsg.id.startsWith("temp_")) return@filter true
-
-                        val hasRealMatch = response.any { realMsg ->
-                            realMsg.from == oldMsg.from &&
-                                    (realMsg.data as? MessageData.Text)?.text ==
-                                    (oldMsg.data as? MessageData.Text)?.text
-                        }
-
-                        !hasRealMatch
-                    }
-
-                    val merged = (response + filteredOld)
-                        .distinctBy { it.id }
-                        .sortedBy { it.id.toLongOrNull() ?: Long.MAX_VALUE }
-
                     state.copy(
-                        messages = state.messages + (chat to merged),
                         loadingMessages = state.loadingMessages - chat,
                         moreOlder = state.moreOlder + (chat to (response.size == 20))
                     )
                 }
+                dao.insertMessages(response.map { it.toEntity(chat) })
             } catch (e: HttpException) {
                 if (e.code() == 401) forceRelogin()
                 else _state.update { it.copy(loadingMessages = it.loadingMessages - chat) }
@@ -462,38 +513,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val currentUser = _state.value.user
         val finalChat = resolveChat(msg, currentUser)
 
-        _state.update { state ->
-            val old = state.messages[finalChat].orEmpty()
-
-            if (old.any { it.id == msg.id && !it.id.startsWith("temp_") }) {
-                return@update state
+        viewModelScope.launch {
+            dao.insertMessages(listOf(msg.toEntity(finalChat)))
+            if (!_state.value.channels.contains(finalChat)) {
+                dao.insertChats(listOf(ChatEntity(finalChat)))
             }
-
-            val filteredOld = if (!msg.id.startsWith("temp_")) {
-                val tempToRemove = old.find {
-                    it.id.startsWith("temp_") &&
-                            (it.data as? MessageData.Text)?.text ==
-                            (msg.data as? MessageData.Text)?.text
-                }
-                if (tempToRemove != null) old - tempToRemove else old
-            } else {
-                old
-            }
-
-            val merged = (filteredOld + msg)
-                .distinctBy { it.id }
-                .sortedBy { it.id.toLongOrNull() ?: Long.MAX_VALUE }
-
-            val newChannels = if (state.channels.contains(finalChat)) {
-                state.channels
-            } else {
-                (state.channels + finalChat).sorted()
-            }
-
-            state.copy(
-                messages = state.messages + (finalChat to merged),
-                channels = newChannels
-            )
         }
     }
 
@@ -526,6 +550,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             store.clear()
             sessionToken = null
             typingSent = false
+
+            dao.clearChats()
+            dao.clearMessages()
+            dao.clearPendingMessages()
 
             _state.update {
                 AppState(
